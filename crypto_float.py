@@ -24,6 +24,8 @@ from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 from urllib.parse import urlsplit, unquote
 
+import request_trace as trace
+from proxy_route import match_rules, static_rules
 from markets import discover, search, Instrument, instrument_label
 from market_runtime import install
 
@@ -201,15 +203,27 @@ def format_price(p):
         return f"{p:,.8f}"
 
 
-def websocket_proxy_options(url):
+def websocket_proxy_options(url, *, bitget_market=False, okx_market=False):
     """Use the same Windows HTTPS proxy and bypass rules as REST."""
     host = urlsplit(url).hostname
     proxy = urllib.request.getproxies().get("https")
-    if not proxy or not host or urllib.request.proxy_bypass(host):
+    if not proxy or not host:
         return {}
     try:
         endpoint = urlsplit(proxy if "://" in proxy else f"http://{proxy}")
         if endpoint.scheme != "http" or not endpoint.hostname:
+            return {}
+        static_route = (host == "fstream.binance.com"
+                        or (host == "ws.bitget.com" and bitget_market)
+                        or (host == "ws.okx.com" and okx_market))
+        if static_route and not urllib.request.getproxies_environment():
+            # Match the Windows static HTTP proxy rules used by catalog and chart requests.
+            legacy, effective = match_rules(host, static_rules())
+            trace.event("ws_static_bypass", legacy_match=legacy, effective_match=effective,
+                        bypass=bool(effective))
+            if effective:
+                return {}
+        elif urllib.request.proxy_bypass(host):
             return {}
         options = {"proxy_type": "http", "http_proxy_host": endpoint.hostname,
                    "http_proxy_port": endpoint.port or 80}
@@ -222,6 +236,13 @@ def websocket_proxy_options(url):
 
 def http_get_json(url, timeout=8):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    endpoint = urlsplit(url)
+    # Quote fallback may run without a catalog or chart trace context.
+    futures_ticker = endpoint.hostname == "fapi.binance.com" and endpoint.path == "/fapi/v1/ticker/24hr"
+    bitget_ticker = endpoint.hostname == "api.bitget.com" and endpoint.path in ("/api/v2/mix/market/ticker", "/api/v2/spot/market/tickers")
+    okx_ticker = endpoint.hostname == "www.okx.com" and endpoint.path == "/api/v5/market/ticker"
+    if futures_ticker or bitget_ticker or okx_ticker or getattr(trace.state, "context", None):
+        return trace.read_json(req, timeout)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return _json.loads(resp.read())
 
@@ -417,6 +438,11 @@ class BitgetExchange(Exchange):
     def parse_ws(self, raw):
         try:
             obj = json.loads(raw)
+            arg = obj.get("arg") or {}
+            futures = self.REST_T.startswith("https://api.bitget.com/api/v2/mix/")
+            market_type = "USDT-FUTURES" if futures else "SPOT"
+            if arg.get("instType") not in (None, market_type):
+                return []
             channel = (obj.get("arg") or {}).get("channel", obj.get("channel"))
             if channel in (None, "ticker") and not obj.get("event") and obj.get("data"):
                 out = []
@@ -431,7 +457,9 @@ class BitgetExchange(Exchange):
                     except Exception:
                         pct = "0"
                     inst = d.get("instId") or d.get("symbol") or obj.get("arg", {}).get("instId", "")
-                    out.append((self.symbol_from_pair(inst), last, pct, "0"))
+                    symbol = self.symbol_from_pair(inst)
+                    if symbol and arg.get("instId") in (None, inst):
+                        out.append((symbol, last, pct, "0"))
                 return out
         except Exception:
             return []
@@ -439,18 +467,32 @@ class BitgetExchange(Exchange):
 
     def rest_ticker(self, symbol):
         try:
-            d = http_get_json(self.REST_T.format(p=self.pair(symbol)), timeout=6)
-            if d.get("code") == "00000" and d.get("data"):
-                t = d["data"][0]
-                last = t.get("lastPr", "")
-                chg = t.get("change24h", "0")
+            pair = self.pair(symbol)
+            payload = http_get_json(self.REST_T.format(p=pair), timeout=6)
+            code = payload.get("code")
+            rows = payload.get("data")
+            if code != "00000" or not isinstance(rows, list):
+                trace.event("bitget_rest_rejected", code=bitget_business_code(code),
+                            category="business_code_or_shape")
+                return None
+            for row in rows:
+                if not isinstance(row, dict) or row.get("symbol") != pair:
+                    continue
+                last = row.get("lastPr")
                 try:
-                    pct = f"{float(chg) * 100:.4f}"
-                except Exception:
-                    pct = "0"
-                return (last, pct)
-        except Exception:
-            return None
+                    price = float(last)
+                except (ValueError, TypeError):
+                    continue
+                try:
+                    pct = float(row.get("change24h", "0")) * 100
+                except (ValueError, TypeError):
+                    pct = 0
+                if math.isfinite(price) and price > 0 and math.isfinite(pct):
+                    return str(last), f"{pct:.4f}"
+            trace.event("bitget_rest_rejected", code="00000", category="missing_valid_quote")
+        except Exception as error:
+            trace.event("bitget_rest_rejected", **quote_error(error))
+        return None
 
     def fetch_klines(self, symbol, interval, limit=60):
         try:
@@ -485,7 +527,34 @@ def make_tray_icon():
 
 
 # ---------------- 行情 Worker（每交易所一个，WS 优先 + REST 兜底）----------------
+BTC_PERPETUAL_ROUTE = "binance|CRYPTO_PERPETUAL|BTCUSDT"
+BITGET_MU_ROUTE = "bitget|CRYPTO_PERPETUAL|MUUSDT"
+OKX_ETH_SPOT_ROUTE = "okx|SPOT|ETH-USDT"
+OKX_BTC_SWAP_ROUTE = "okx|CRYPTO_PERPETUAL|BTC-USDT-SWAP"
+QUOTE_DIAGNOSTIC_ROUTES = {
+    BTC_PERPETUAL_ROUTE, BITGET_MU_ROUTE, OKX_ETH_SPOT_ROUTE, OKX_BTC_SWAP_ROUTE,
+    "okx|SPOT|BTC-USDT", "binance|SPOT|BTCUSDT", "binance|TRADIFI_PERPETUAL|SOXLUSDT",
+    "bitget|SPOT|BTCUSDT", "bitget|CRYPTO_PERPETUAL|BTCUSDT",
+}
+
+
+def bitget_business_code(value):
+    return value if isinstance(value, str) and len(value) <= 8 and value.isascii() and value.isdigit() else None
+
+
+def quote_error(error):
+    inner = getattr(error, "reason", error)
+    return dict(error=type(inner).__name__, errno=getattr(inner, "errno", None),
+                winerror=getattr(inner, "winerror", None), status=getattr(inner, "status_code", None))
+
+
+def quote_diagnostics_enabled(route):
+    return route in QUOTE_DIAGNOSTIC_ROUTES or route.startswith("bitget|SPOT|")
+
+
 class MarketWorker(threading.Thread):
+    # Preserve the previous minimum retry interval (24 x 2.5s), not REST request time.
+    RETRY_SECONDS = 24 * 2.5
     def __init__(self, exchange, symbols, on_ticker, on_status):
         super().__init__(daemon=True)
         self.exchange = exchange
@@ -494,24 +563,47 @@ class MarketWorker(threading.Thread):
         self.on_status = on_status    # ("live"|"rest"|"down")
         self._ws = None
         self._stopping = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._retry_wakeup = threading.Event()
+        self._stop_event = threading.Event()
         self._pending = None
         self._connected = False
         self._opened = False
         self._latest = {}
         self.mode = "ws"   # "ws" | "rest"
+        self.quote_trace = (trace.begin("perpetual_quote", route=exchange.key)
+                            if quote_diagnostics_enabled(exchange.key) else None)
+        self.ws_attempt = 0
+        self._quote_event("worker_created")
+
+    def _quote_event(self, stage, **fields):
+        if self.quote_trace is not None:
+            trace.event(stage, self.quote_trace, attempt=self.ws_attempt, **fields)
+
+    def _rest_quote(self, symbol):
+        if self.quote_trace is None:
+            return self.exchange.rest_ticker(symbol)
+        context = trace.begin("perpetual_rest", route=self.exchange.key, worker_id=self.quote_trace["id"])
+        trace.event("REST_fallback_started", context)
+        with trace.bind(context):
+            result = self.exchange.rest_ticker(symbol)
+        trace.event("REST_fallback_result", context, response=bool(result),
+                    reason=context.get("failure"))
+        return result
 
     def update_symbols(self, symbols):
         with self._lock:
             self._pending = list(symbols)
-            try:
-                if self._ws:
-                    self._ws.close()
-            except Exception:
-                pass
+            self.mode = "ws"
+            ws = self._ws
+        self._retry_wakeup.set()
+        if ws:
+            ws.close()
 
     def stop(self):
         self._stopping = True
+        self._stop_event.set()
+        self._retry_wakeup.set()
         try:
             if self._ws:
                 self._ws.close()
@@ -519,43 +611,46 @@ class MarketWorker(threading.Thread):
             pass
 
     def run(self):
-        while not self._stopping:
-            with self._lock:
-                if self._pending is not None:
-                    self.symbols = self._pending
-                    self._pending = None
-                    self.mode = "ws"   # 切换后重试 WS
-            syms = list(self.symbols)
-            if not syms:
-                time.sleep(1)
-                continue
-
-            if self.mode != "rest":
-                connected = self._try_ws(syms)
-                if not connected:
-                    self.mode = "rest"
-                    self.on_status("down")
-                # 已连接过又断开 -> mode 仍为 ws，外层循环重连
-            if self.mode == "rest":
-                self._poll_rest(syms)
-                # 轮询一段时间后回到外层重试 WS（否则会永久停在轮询）
+        # REST may block in HTTPS; it must never own the WS reconnect schedule.
+        self._quote_event("worker_started")
+        rest_thread = threading.Thread(target=self._rest_loop, daemon=True)
+        rest_thread.start()
+        try:
+            while not self._stopping:
                 with self._lock:
-                    if self._pending is None:
-                        self.mode = "ws"
-            if self._stopping:
-                break
-            time.sleep(1.5)
+                    if self._pending is not None:
+                        self.symbols = self._pending
+                        self._pending = None
+                    syms = list(self.symbols)
+                if not syms:
+                    self._stop_event.wait(1)
+                    continue
+                received = self._try_ws(syms)
+                with self._lock:
+                    self._connected = self._opened = False
+                    if not self._stopping:
+                        self.mode = "rest"
+                        self.on_status("down")
+                if self._stopping:
+                    break
+                self._retry_wakeup.wait(1.5 if received else self.RETRY_SECONDS)
+                self._retry_wakeup.clear()
+        finally:
+            self._stop_event.set()
+            rest_thread.join(timeout=1)
+
+    def _rest_loop(self):
+        while not self._stopping and not self._stop_event.is_set():
+            with self._lock:
+                poll = self.mode == "rest" and not self._connected and self._pending is None
+                syms = list(self.symbols)
+            if poll and syms:
+                self._poll_rest(syms)
+            else:
+                self._stop_event.wait(.1)
 
     def force_reconnect(self):
-        """供刷新按钮调用：立即重连 WS 并重置为实时模式"""
-        with self._lock:
-            self._pending = list(self.symbols)
-            self.mode = "ws"
-            try:
-                if self._ws:
-                    self._ws.close()
-            except Exception:
-                pass
+        self.update_symbols(self.symbols)
 
     def _try_ws(self, syms):
         """按优先级依次尝试 WS 端点，任一连通即返回 True"""
@@ -564,13 +659,24 @@ class MarketWorker(threading.Thread):
                 return False
             if not url:
                 continue
-            self._connected = False
-            self._opened = False
+            with self._lock:
+                self._connected = self._opened = False
+                self._latest = {}
+            received = False
+            opened = False
+            first_message = True
+            self.ws_attempt += 1
+            self._quote_event("reconnect_started" if self.ws_attempt > 1 else "connection_started")
 
             def on_open(ws, _sub=sub):
-                self._opened = True
-                self._latest = {}
-                self.on_status("down")
+                nonlocal opened
+                with self._lock:
+                    if self._ws is not ws or self._pending is not None or self._stopping:
+                        return
+                    self._opened = opened = True
+                    self._quote_event("handshake_success")
+                    self._latest = {}
+                    self.on_status("rest" if self.mode == "rest" else "down")
                 if _sub:
                     try:
                         ws.send(json.dumps(_sub))
@@ -578,6 +684,12 @@ class MarketWorker(threading.Thread):
                         pass
 
             def on_msg(ws, message):
+                nonlocal received, first_message
+                if self._ws is not ws or self._pending is not None or self._stopping:
+                    return
+                if first_message:
+                    first_message = False
+                    self._quote_event("first_message_received", bytes=len(message))
                 # 处理 OKX/Bitget 的文本 ping
                 try:
                     if isinstance(message, str) and message.strip() == "ping":
@@ -589,124 +701,197 @@ class MarketWorker(threading.Thread):
                     return
                 try:
                     obj = json.loads(message)
+                    if self.quote_trace is not None and self.exchange.key.startswith("bitget|"):
+                        arg = obj.get("arg") or {}
+                        if obj.get("event") == "subscribe":
+                            expected = sub["args"][0]
+                            self._quote_event("subscription_ack", matched=all(
+                                arg.get(k) == expected[k] for k in ("instType", "channel", "instId")))
+                        elif obj.get("event") == "error":
+                            self._quote_event("subscription_error", code=bitget_business_code(str(obj.get("code", ""))))
+                    if self.quote_trace is not None and self.exchange.key.startswith("okx|") and obj.get("event") == "subscribe":
+                        arg = obj.get("arg") or {}
+                        self._quote_event("subscription_ack", matched=(
+                            arg.get("channel") == "tickers" and arg.get("instId") == self.exchange.instrument.instrument_id))
                     if obj.get("event") == "error":
+                        if self.quote_trace is not None and self.exchange.key.startswith("okx|"):
+                            self._quote_event("subscription_error", code=bitget_business_code(str(obj.get("code", ""))))
                         self._connected = False
                         ws.close()
                         return
                 except (ValueError, AttributeError):
                     return
-                for t in self.exchange.parse_ws(message):
+                tickers = self.exchange.parse_ws(message)
+                ts = str(obj.get("ts", ""))
+                exchange_ts = int(ts) if ts.isascii() and ts.isdecimal() and len(ts) <= 15 else None
+                if self.quote_trace is not None and not any(t[0] in syms for t in tickers):
+                    self._quote_event("ticker_rejected", category="event_or_symbol")
+                for t in tickers:
                     try:
                         price, pct = float(t[1]), float(t[2])
                         if not math.isfinite(price) or price <= 0 or not math.isfinite(pct):
                             continue
                     except (ValueError, TypeError):
                         continue
-                    self._latest[t[0]] = time.monotonic()
-                    self.on_ticker(*t)
-                if all(time.monotonic() - self._latest.get(s, 0) < STALE_SECONDS for s in syms):
-                    self._connected = True
-                    self.on_status("live")
+                    with self._lock:
+                        if self._ws is not ws or self._pending is not None or self._stopping:
+                            return
+                        self._latest[t[0]] = time.monotonic()
+                        if all(time.monotonic() - self._latest.get(s, 0) < STALE_SECONDS for s in syms):
+                            self._connected = received = True
+                            self.mode = "ws"
+                        if self.quote_trace is not None:
+                            self._quote_event("ticker_parsed" if t[0] in syms else "ticker_rejected",
+                                              source="WS", price=price, exchange_ts=exchange_ts)
+                        self.on_ticker(*t)
+                        if self._connected:
+                            self.on_status("live")
 
             def on_err(ws, e):
-                self.on_status("down")
+                self._quote_event("ws_error" if opened else "handshake_failed", **quote_error(e))
+                with self._lock:
+                    if self._ws is ws and not self._stopping:
+                        self._connected = self._opened = False
+                        self.mode = "rest"
+                        self.on_status("down")
 
             def on_close(ws, code, msg):
-                self.on_status("down")
+                self._quote_event("connection_closed", close_code=code)
+                with self._lock:
+                    if self._ws is ws and not self._stopping:
+                        self._connected = self._opened = False
+                        self.mode = "rest"
+                        self.on_status("down")
 
             # 连接超时看门狗：9s 内未握手成功则强制中断，切换到下一个端点
-            watchdog = threading.Timer(9.0, self._abort_pending)
+            watchdog = threading.Timer(9.0, lambda: self._abort_pending(ws))
             watchdog.daemon = True
-            watchdog.start()
             monitor_done = threading.Event()
             monitor_thread = None
             def monitor():
                 opened_at = time.monotonic()
                 heartbeat_at = opened_at
                 while not monitor_done.wait(2):
-                    if self._stopping:
+                    if self._stopping or self._ws is not ws:
                         return
                     now = time.monotonic()
                     if now - opened_at > STALE_SECONDS and any(
                             now - self._latest.get(s, opened_at) > STALE_SECONDS for s in syms):
-                        self._connected = False
-                        self.on_status("down")
-                        if self._ws:
-                            self._ws.close()
+                        on_err(ws, "stale market data")
+                        ws.close()
                         return
                     if self._opened and self.exchange.key.split("|")[0] in ("okx", "bitget") and now - heartbeat_at >= 15:
                         try:
-                            self._ws.send("ping")
+                            ws.send("ping")
                         except Exception:
                             return
                         heartbeat_at = now
             try:
-                self._ws = websocket.WebSocketApp(
+                ws = websocket.WebSocketApp(
                     url,
                     on_open=on_open, on_message=on_msg,
                     on_error=on_err, on_close=on_close,
                 )
+                self._ws = ws
+                watchdog.start()
                 monitor_thread = threading.Thread(target=monitor, daemon=True)
                 monitor_thread.start()
                 # Always verify the exchange certificate and hostname.
-                self._ws.run_forever(
+                with trace.bind(self.quote_trace):
+                    if self.exchange.key.split("|", 1)[0] == "bitget":
+                        options = websocket_proxy_options(url, bitget_market=True)
+                    elif self.exchange.key.split("|", 1)[0] == "okx":
+                        options = websocket_proxy_options(url, okx_market=True)
+                    else:
+                        options = websocket_proxy_options(url)
+                if self.quote_trace is not None:
+                    host = urlsplit(url).hostname
+                    try:
+                        from websocket._url import get_proxy_info
+                        selected, _, _ = get_proxy_info(host, True, options.get("http_proxy_host"),
+                                                       options.get("http_proxy_port", 0))
+                        target = "proxy" if selected else "origin"
+                    except Exception:
+                        target = "unknown"
+                    if sub:
+                        arg = sub["args"][0]
+                        stream = f'{arg.get("instId", "")}:{arg.get("channel", "")}'
+                    else:
+                        stream = self.exchange.pair(syms[0]).lower() + "@ticker"
+                    self._quote_event("ws_proxy_selection", host=host, stream=stream,
+                                      explicit_proxy=bool(options.get("http_proxy_host")),
+                                      target=target, basis="websocket-client resolver")
+                ws.run_forever(
                     ping_interval=15, ping_timeout=8,
                     sslopt={"cert_reqs": ssl.CERT_REQUIRED, "check_hostname": True},
-                    **websocket_proxy_options(url),
+                    **options,
                 )
-            except Exception:
-                pass
+            except Exception as error:
+                self._quote_event("ws_error" if opened else "handshake_failed", **quote_error(error))
             finally:
                 monitor_done.set()
                 watchdog.cancel()
                 if monitor_thread:
                     monitor_thread.join(timeout=1)
-            if self._connected:
+            if received:
                 return True
             # 该端点不通，继续尝试下一个
         return False
 
-    def _abort_pending(self):
+    def _abort_pending(self, ws=None):
         """握手未成功则主动关闭当前 WS，避免卡在超长等待上"""
-        if not self._opened:
+        ws = ws if ws is not None else self._ws
+        if ws is self._ws and not self._opened:
             try:
-                if self._ws:
-                    self._ws.close()
+                if ws:
+                    ws.close()
             except Exception:
                 pass
 
     def _poll_rest(self, syms):
-        """REST 轮询 24 轮（每轮请求耗时 + 2.5s），之后重试 WS。"""
+        """REST 后台轮询；WS 重试由独立调度负责，不等待本批请求。"""
         for _ in range(24):
             if self._stopping:
                 return
             with self._lock:
                 if self._pending is not None:
-                    self.symbols = self._pending
-                    self._pending = None
-                    return   # 外层重连
+                    return  # Only the WS supervisor consumes subscription changes.
+                if self._connected or self.symbols != syms:
+                    return
                 cur = list(self.symbols)
             successful = 0
+            requested_at = time.monotonic()
             with ThreadPoolExecutor(max_workers=MAX_COINS) as pool:
-                results = list(pool.map(self.exchange.rest_ticker, cur))
-            for symbol, result in zip(cur, results):
-                if self._stopping:
+                results = list(pool.map(self._rest_quote, cur))
+            # Publish atomically against WS receipt: a late REST response cannot
+            # overwrite a resumed WS quote or an updated/stopped subscription.
+            with self._lock:
+                if self._stopping or self._connected or self._pending is not None or self.symbols != cur:
                     return
-                if result:
-                    try:
-                        price, pct = float(result[0]), float(result[1])
-                        if math.isfinite(price) and price > 0 and math.isfinite(pct):
-                            self.on_ticker(symbol, result[0], result[1], "0")
-                            successful += 1
-                    except (ValueError, TypeError):
-                        pass
-            self.on_status("rest" if successful == len(cur) else "down")
+                self._publish_rest(cur, results, requested_at)
             # 分段睡眠 2.5s
             for _ in range(25):
-                if self._stopping:
+                if self._stopping or self._connected or self._pending is not None:
                     return
                 time.sleep(0.1)
 
+    def _publish_rest(self, cur, results, requested_at):
+        successful = 0
+        for symbol, result in zip(cur, results):
+            if self._stopping:
+                return
+            if self._latest.get(symbol, 0) > requested_at:
+                successful += 1
+                continue
+            if result:
+                try:
+                    price, pct = float(result[0]), float(result[1])
+                    if math.isfinite(price) and price > 0 and math.isfinite(pct):
+                        self.on_ticker(symbol, result[0], result[1], "0")
+                        successful += 1
+                except (ValueError, TypeError):
+                    pass
+        self.on_status("rest" if successful == len(cur) else "down")
 
 # ---------------- K 线蜡烛图 ----------------
 class KlineChart(QWidget):
@@ -863,6 +1048,10 @@ class KlineWindow(QWidget):
         fl = QHBoxLayout()
         fl.setContentsMargins(12, 4, 12, 8)
         fl.addWidget(self.status)
+        self._retry_kline = QPushButton("重试")
+        self._retry_kline.clicked.connect(self._fetch)
+        self._retry_kline.hide()
+        fl.addWidget(self._retry_kline)
         fl.addStretch()
         v.addLayout(fl)
 
@@ -876,7 +1065,7 @@ class KlineWindow(QWidget):
         self.restyle()
         self._fetch()
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self._fetch)
+        self.timer.timeout.connect(self._refresh_klines)
         self.timer.start(30000)
 
     def _change_interval(self, iv):
@@ -885,28 +1074,64 @@ class KlineWindow(QWidget):
         self.status.setText("加载中…")
         self._fetch()
 
+    def _refresh_klines(self):
+        if getattr(self, "_kline_context", None) is None and self._retry_kline.isHidden():
+            self._fetch()
+
     def _fetch(self):
+        self._retry_kline.hide()
         self.status.setText(f"刷新中… ({self.interval})")
 
         self._request_id += 1
         request_id, interval = self._request_id, self.interval
+        key = self.exchange.key.split("|")
+        context = trace.begin("kline", exchange=key[0], market=key[1] if len(key)>1 else "SPOT",
+                              instrument=self.exchange.pair(self.symbol), interval=interval)
+        self._kline_context = context
+        trace.event("loading_on", context)
+        def deadline():
+            if not self._closed and self._request_id == request_id and self._kline_context is context:
+                self._request_id += 1
+                self._kline_context = None
+                self.status.setText("加载超时，请重试")
+                self._retry_kline.show()
+                trace.event("gui_timeout", context)
+                trace.event("loading_off", context)
+        QTimer.singleShot(12000, self, deadline)
         def work():
-            data = self.exchange.fetch_klines(self.symbol, interval, 60)
-            self.klines_ready.emit(request_id, interval, data)
+            with trace.bind(context):
+                try:
+                    data = self.exchange.fetch_klines(self.symbol, interval, 60)
+                    trace.event("adapter_result", count=len(data) if isinstance(data, list) else None)
+                except Exception as error:
+                    trace.event("worker_failed", error=type(error).__name__, reason=trace.reason(error))
+                    context["failure"] = trace.reason(error)
+                    data = []
+                self.klines_ready.emit(request_id, interval, data if isinstance(data, list) else [])
+                trace.event("signal_emitted")
         threading.Thread(target=work, daemon=True).start()
 
     def _on_klines(self, request_id, interval, data):
         if self._closed or request_id != self._request_id or interval != self.interval:
             return
+        context = getattr(self, "_kline_context", None)
+        self._kline_context = None
+        if context:
+            trace.event("gui_callback", context, count=len(data))
+            trace.event("loading_off", context)
         try:
             data = [k for k in data if len(k) >= 5 and all(
                 math.isfinite(float(v)) and float(v) > 0 for v in k[1:5])]
         except (ValueError, TypeError):
             data = []
         if not data:
-            self.status.setText("加载失败（{0}）".format(self.exchange.name))
+            reason = (context or {}).get("failure", "无有效 K 线数据")
+            self.status.setText(f"加载失败：{reason}")
+            self._retry_kline.show()
             return
         self.chart.set_klines(data)
+        if context:
+            trace.event("chart_data_applied", context, count=len(data))
         last = float(data[-1][4])
         self.status.setText(f"最新: {format_price(last)}  · {self.interval}  · {self.exchange.name}  · 30s 刷新")
 
@@ -1109,10 +1334,12 @@ class ResizeGrip(QLabel):
 
 # ---------------- 主浮窗 ----------------
 class CryptoFloat(QWidget):
+    perpetual_quote_signal = Signal(str, str, str, str, str, str, object)
     ticker_signal = Signal(str, str, str, str, str)  # exchange_key, symbol, price, pct, chg
     status_signal = Signal(str, str)                   # exchange_key, mode
     migration_ready = Signal(object)
     catalog_ready = Signal(object, str)
+    catalog_diagnostic_ready = Signal(object, object, str)
     coin_validated = Signal(str, str, bool)
     refresh_done_signal = Signal(str)                  # 完成提示文案
 
@@ -1153,6 +1380,7 @@ class CryptoFloat(QWidget):
             self._add_row(c["exchange"], c["symbol"], persist=False)
 
         self.ticker_signal.connect(self._on_ticker)
+        self.perpetual_quote_signal.connect(self._apply_perpetual_quote)
         self.status_signal.connect(self._on_status)
         self.refresh_done_signal.connect(self._on_refresh_done)
 
@@ -1161,6 +1389,7 @@ class CryptoFloat(QWidget):
         self.alarm_timer.start(2000)
         self.coin_validated.connect(self._finish_add_coin)
         self.catalog_ready.connect(self._show_catalog)
+        self.catalog_diagnostic_ready.connect(self._catalog_completed)
         self.migration_ready.connect(self._apply_legacy_migration)
         self.status_timer = QTimer(self)
         self.status_timer.timeout.connect(self._render_status)
@@ -1594,20 +1823,46 @@ class CryptoFloat(QWidget):
         market, ok = QInputDialog.getItem(self, "市场", "选择市场", ["Spot", "Perpetual"], 0, False)
         if not ok:
             return
-        if exchange == "okx" and market == "Perpetual":
-            QMessageBox.information(self, "暂不可用", "OKX SWAP 尚未完成实网验证，本实验暂不开放。")
-            return
         keyword, ok = QInputDialog.getText(self, "查找交易标的", "输入 BTC、ETH、SOXL 或原生合约 ID")
         if not ok or not keyword.strip():
             return
+        context = trace.begin("catalog", exchange=exchange, market=market.lower())
+        self._catalog_request = context
         self.add_btn.setEnabled(False)
+        self._catalog_progress = QLabel("正在搜索市场目录…", self)
+        self._catalog_progress.move(12, 45)
+        self._catalog_progress.adjustSize()
+        self._catalog_progress.show()
+        trace.event("loading_on", context)
+        self._catalog_deadline = QTimer(self)
+        self._catalog_deadline.setSingleShot(True)
+        self._catalog_deadline.timeout.connect(
+            lambda: self._catalog_completed(context, [], "市场目录等待超时，请重试。"))
+        self._catalog_deadline.start(22000)
         def lookup():
-            try:
-                matches = search(discover(exchange, market.lower()), keyword)
-                self.catalog_ready.emit(matches, "")
-            except Exception as error:
-                self.catalog_ready.emit([], f"市场目录不可访问：{type(error).__name__}。请检查网络或地区限制。")
+            with trace.bind(context):
+                try:
+                    matches = search(discover(exchange, market.lower()), keyword)
+                    trace.event("search_filtered", count=len(matches))
+                    self.catalog_diagnostic_ready.emit(context, matches, "")
+                except Exception as error:
+                    trace.event("worker_failed", error=type(error).__name__, reason=trace.reason(error))
+                    self.catalog_diagnostic_ready.emit(context, [], f"市场目录加载失败：{trace.reason(error)}")
+                trace.event("signal_emitted")
         threading.Thread(target=lookup, daemon=True).start()
+
+    def _catalog_completed(self, context, matches, error):
+        if getattr(self, "_catalog_request", None) is not context:
+            trace.event("late_callback_ignored", context)
+            return
+        self._catalog_request = None
+        self._catalog_deadline.stop()
+        self._catalog_deadline.deleteLater()
+        self._catalog_progress.deleteLater()
+        trace.event("gui_callback", context, count=len(matches), failed=bool(error))
+        trace.event("loading_off", context)
+        with trace.bind(context):
+            self._show_catalog(matches, error)
 
     def _show_catalog(self, matches, error):
         self.add_btn.setEnabled(True)
@@ -1618,6 +1873,7 @@ class CryptoFloat(QWidget):
             return
         labels = [instrument_label(i) for i in matches]
         prompt = "— 请选择具体标的 —"
+        trace.event("selection_dialog_open")
         chosen, ok = QInputDialog.getItem(self, "选择真实交易标的", "合约显示 Last Price，不代表基础 ETF 现货成交", [prompt] + labels, 0, False)
         if not ok or chosen not in labels or len(self.rows) >= MAX_COINS:
             return
@@ -1663,7 +1919,7 @@ class CryptoFloat(QWidget):
             else:
                 w = MarketWorker(
                     EXCHANGES[ex_key], syms,
-                    on_ticker=lambda s, p, pct, chg, ek=ex_key: self.ticker_signal.emit(ek, s, p, pct, chg),
+                    on_ticker=lambda s, p, pct, chg, ek=ex_key: self._emit_worker_quote(ek, s, p, pct, chg),
                     on_status=lambda mode, ek=ex_key: self.status_signal.emit(ek, mode),
                 )
                 self.workers[ex_key] = w
@@ -1815,6 +2071,29 @@ class CryptoFloat(QWidget):
         QApplication.quit()
 
     # ---------- 回调 ----------
+    def _emit_worker_quote(self, ex_key, symbol, price, pct, chg):
+        worker = self.workers.get(ex_key)
+        if quote_diagnostics_enabled(ex_key) and worker is not None:
+            source = "WS" if threading.current_thread() is worker else "REST"
+            context = trace.begin("perpetual_gui", route=ex_key, worker_id=worker.quote_trace["id"])
+            trace.event("quote_signal_emitted", context, source=source, price=price)
+            self.perpetual_quote_signal.emit(ex_key, symbol, price, pct, chg, source, context)
+        else:
+            self.ticker_signal.emit(ex_key, symbol, price, pct, chg)
+
+    def _apply_perpetual_quote(self, ex_key, symbol, price, pct, chg, source, context):
+        row = self.rows.get(self._row_key(ex_key, symbol))
+        if row is None:
+            trace.event("gui_quote_rejected", context, reason="row_missing")
+            return
+        before = row.last_update
+        self._on_ticker(ex_key, symbol, price, pct, chg)
+        if row.last_update != before:
+            row.quote_source = source
+            trace.event("gui_quote_applied", context, source=source, price=price)
+        else:
+            trace.event("gui_quote_rejected", context, reason="quote_not_applied")
+
     def _on_ticker(self, ex_key, symbol, price, pct, chg):
         key = self._row_key(ex_key, symbol)
         row = self.rows.get(key)
@@ -1838,7 +2117,25 @@ class CryptoFloat(QWidget):
             states.append(mode)
             label = {"live": "实时", "rest": "轮询", "down": "无有效行情"}[mode]
             for row in rows:
-                row.setToolTip(f"{row.exchange.name}: {label}")
+                if quote_diagnostics_enabled(key):
+                    source = getattr(row, "quote_source", None)
+                    if not row.last_update:
+                        quote_state = "UNAVAILABLE"
+                    elif now - row.last_update > STALE_SECONDS:
+                        quote_state = "STALE"
+                    elif source == "WS" and mode == "live":
+                        quote_state = "WS LIVE"
+                    elif source == "REST" and mode == "rest":
+                        quote_state = "REST FALLBACK"
+                    else:
+                        quote_state = "UNAVAILABLE"
+                    row.setToolTip(f"{row.exchange.name}: {quote_state}")
+                    if getattr(row, "_logged_quote_state", None) != quote_state:
+                        row._logged_quote_state = quote_state
+                        worker = self.workers[key]
+                        worker._quote_event("quote_state", state=quote_state, source=source)
+                else:
+                    row.setToolTip(f"{row.exchange.name}: {label}")
         if not states or all(x == "down" for x in states):
             text, color = "● 无有效行情 · 重连中", C_DEAD
         elif any(x == "down" for x in states):
@@ -2013,3 +2310,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+

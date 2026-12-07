@@ -80,10 +80,13 @@ def parse_catalog(exchange, market, response):
             result.append(Instrument(exchange, market, ident, base, quote, category, status, row.get("contractType", row.get("symbolType", "SPOT")), row.get("underlyingType", ""), dict(row)))
     return result
 
+import request_trace as trace
+
 def discover(exchange, market):
     request = urllib.request.Request(URLS[exchange, market], headers={"User-Agent":"MarketFloatWidget"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return parse_catalog(exchange, market, json.load(response))
+    rows = parse_catalog(exchange, market, trace.read_json(request, 20))
+    trace.event("catalog_parsed", count=len(rows))
+    return rows
 
 def _normalize(value):
     return "".join(c for c in value.upper() if c not in " /-_")
