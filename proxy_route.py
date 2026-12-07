@@ -21,6 +21,9 @@ def match_rules(host, rules):
     """Return legacy and sanitized first match categories, without returning rule text."""
     if not rules:
         return None, None
+    # Empty overrides never participate in routing, so they need no DNS lookup.
+    if not any(rule.strip() for rule in rules.split(";")):
+        return ("empty" if "" in rules.split(";") else None), None
     names = [("hostname", host)]
     for category, resolve in (("ipv4", socket.gethostbyname), ("canonical", socket.getfqdn)):
         try:
