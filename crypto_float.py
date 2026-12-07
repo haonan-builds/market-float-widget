@@ -41,7 +41,7 @@ import websocket
 import json as _json
 
 # ---------------- 全局配置 ----------------
-__version__ = "0.2.0-dev"
+__version__ = "0.2.0-beta.1"
 STALE_SECONDS = 30
 
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".crypto_float_config.json")
