@@ -41,7 +41,7 @@ import websocket
 import json as _json
 
 # ---------------- 全局配置 ----------------
-__version__ = "0.2.0-beta.1"
+__version__ = "0.2.0-beta.2"
 STALE_SECONDS = 30
 
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".crypto_float_config.json")
@@ -495,15 +495,19 @@ class BitgetExchange(Exchange):
         return None
 
     def fetch_klines(self, symbol, interval, limit=60):
-        try:
-            d = http_get_json(self.KL.format(p=self.pair(symbol),
-                                             i=self.KL_INTERVALS.get(interval, interval),
-                                             l=limit), timeout=8)
-            arr = d.get("data", []) if isinstance(d, dict) else d
-            arr = sorted(arr, key=lambda x: int(x[0]))  # 由旧到新
-            return arr
-        except Exception:
-            return []
+        payload = http_get_json(self.KL.format(
+            p=self.pair(symbol), i=self.KL_INTERVALS.get(interval, interval), l=limit), timeout=8)
+        code = payload.get("code") if isinstance(payload, dict) else None
+        accepted = code == "00000"
+        trace.event("business_validation", accepted=accepted, code=bitget_business_code(code))
+        if not accepted:
+            raise ValueError(f"Bitget candle business error ({bitget_business_code(code) or 'invalid response'})")
+        rows = payload.get("data")
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("Bitget returned no candle data")
+        candles = sorted(rows, key=lambda row: int(row[0]))
+        trace.event("candles_parsed", count=len(candles))
+        return candles
 
 
 EXCHANGES = {
@@ -898,6 +902,7 @@ class KlineChart(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.klines = []
+        self.empty_text = "加载中…"
         self.setMinimumHeight(140)
         self.restyle()
 
@@ -917,7 +922,7 @@ class KlineChart(QWidget):
         if not self.klines:
             painter.setPen(QColor(C_TEXT_DIM))
             painter.setFont(QFont("", 9))
-            painter.drawText(self.rect(), Qt.AlignCenter, "加载中…")
+            painter.drawText(self.rect(), Qt.AlignCenter, self.empty_text)
             return
 
         ml, mr, mt, mb = 6, 56, 10, 8
@@ -1080,6 +1085,8 @@ class KlineWindow(QWidget):
 
     def _fetch(self):
         self._retry_kline.hide()
+        self.chart.empty_text = "加载中…"
+        self.chart.update()
         self.status.setText(f"刷新中… ({self.interval})")
 
         self._request_id += 1
@@ -1088,11 +1095,14 @@ class KlineWindow(QWidget):
         context = trace.begin("kline", exchange=key[0], market=key[1] if len(key)>1 else "SPOT",
                               instrument=self.exchange.pair(self.symbol), interval=interval)
         self._kline_context = context
+        trace.event("kline_request_started", context)
         trace.event("loading_on", context)
         def deadline():
             if not self._closed and self._request_id == request_id and self._kline_context is context:
                 self._request_id += 1
                 self._kline_context = None
+                self.chart.empty_text = "加载超时，请重试"
+                self.chart.update()
                 self.status.setText("加载超时，请重试")
                 self._retry_kline.show()
                 trace.event("gui_timeout", context)
@@ -1105,7 +1115,7 @@ class KlineWindow(QWidget):
                     trace.event("adapter_result", count=len(data) if isinstance(data, list) else None)
                 except Exception as error:
                     trace.event("worker_failed", error=type(error).__name__, reason=trace.reason(error))
-                    context["failure"] = trace.reason(error)
+                    context["failure"] = str(error) if isinstance(error, ValueError) and str(error).startswith("Bitget ") else trace.reason(error)
                     data = []
                 self.klines_ready.emit(request_id, interval, data if isinstance(data, list) else [])
                 trace.event("signal_emitted")
@@ -1126,6 +1136,8 @@ class KlineWindow(QWidget):
             data = []
         if not data:
             reason = (context or {}).get("failure", "无有效 K 线数据")
+            self.chart.empty_text = "暂无 K 线 · 可重试"
+            self.chart.update()
             self.status.setText(f"加载失败：{reason}")
             self._retry_kline.show()
             return

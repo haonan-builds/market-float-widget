@@ -268,7 +268,7 @@ class RegressionTests(unittest.TestCase):
     def test_exchange_candle_adapters(self):
         candles=[['2','10','12','9','11'],['1','9','11','8','10']]
         for exchange in (m.OKXExchange(),m.BitgetExchange()):
-            with patch.object(m,'http_get_json',return_value={'data':candles}):
+            with patch.object(m,'http_get_json',return_value={'code':'00000' if exchange.key == 'bitget' else '0','data':candles}):
                 self.assertEqual(exchange.fetch_klines('BTC','1h')[0][0],'1')
         with patch.object(m,'http_get_json',return_value=list(reversed(candles))):
             self.assertEqual(m.BinanceExchange().fetch_klines('BTC','1h')[0][0],'1')

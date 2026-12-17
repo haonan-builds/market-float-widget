@@ -88,7 +88,7 @@ def read_json(request, timeout):
             scheme = "invalid"
         event("http_start", host=host, endpoint=urlsplit(request.full_url).path,
               proxy_source="environment" if env else "windows_registry",
-              https_proxy=bool(proxy), proxy_scheme=scheme, bypass=urllib.request.proxy_bypass(host),
+              https_proxy=bool(proxy), proxy_scheme=scheme,
               socket_timeout_s=timeout, static_proxy=proxy_shape())
     stage = "http_open"
     try:
