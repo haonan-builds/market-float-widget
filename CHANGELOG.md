@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0-beta.3 (unreleased)
+
+- Use the new Market Float Widget icon for the Windows executable, application windows and system tray.
+- Keep the floating tool window out of the taskbar and Alt+Tab. Double-click the tray icon to restore it.
+
 ## 0.2.0-dev — experimental
 
 - Move runtime source to PySide6 6.8.3.
