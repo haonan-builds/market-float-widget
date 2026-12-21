@@ -35,13 +35,13 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QButtonGroup, QScrollArea, QFrame
 )
 from PySide6.QtCore import Qt, QTimer, QPoint, QRect, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QPainter, QCursor, QIcon, QPixmap, QPen, QBrush
+from PySide6.QtGui import QAction, QColor, QFont, QPainter, QCursor, QIcon, QPen, QBrush
 
 import websocket
 import json as _json
 
 # ---------------- 全局配置 ----------------
-__version__ = "0.2.0-beta.2"
+__version__ = "0.2.0-beta.3"
 STALE_SECONDS = 30
 
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".crypto_float_config.json")
@@ -517,17 +517,6 @@ EXCHANGES = {
 }
 EXCHANGE_ORDER = ["binance", "okx", "bitget"]
 install(globals())
-
-
-def make_tray_icon():
-    pix = QPixmap(64, 64)
-    pix.fill(QColor(C_BG))
-    p = QPainter(pix)
-    p.setPen(QColor(C_ACCENT))
-    p.setFont(QFont("Arial", 36, QFont.Bold))
-    p.drawText(pix.rect(), Qt.AlignCenter, "$")
-    p.end()
-    return QIcon(pix)
 
 
 # ---------------- 行情 Worker（每交易所一个，WS 优先 + REST 兜底）----------------
@@ -1657,12 +1646,10 @@ class CryptoFloat(QWidget):
             w.restyle()
         if self._tray_menu is not None:
             self._tray_menu.setStyleSheet(menu_style())
-        if self.tray is not None:
-            self.tray.setIcon(make_tray_icon())
 
     # ---------- 系统托盘 ----------
     def _build_tray(self):
-        self.tray = QSystemTrayIcon(make_tray_icon(), self)
+        self.tray = QSystemTrayIcon(QApplication.windowIcon(), self)
         menu = QMenu()
         menu.setStyleSheet(menu_style())
         self._tray_menu = menu
@@ -2313,6 +2300,8 @@ class CryptoFloat(QWidget):
 
 def main():
     app = QApplication(sys.argv)
+    icon_path = os.path.join(os.path.dirname(__file__), "assets", "market-float.ico")
+    app.setWindowIcon(QIcon(icon_path))
     app.setQuitOnLastWindowClosed(False)
     f = CryptoFloat()
     f.show()
